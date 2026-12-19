@@ -75,7 +75,8 @@ def health(request: Request) -> dict[str, str]:
 
 
 @app.get("/quota")
-def quota() -> dict[str, int]:
+def quota(response: Response) -> dict[str, int]:
+    response.headers["Cache-Control"] = "no-store"
     with db.connect("api") as database:
         return database.execute(
             "SELECT capacity, reserved, spent, capacity - reserved - spent AS available FROM quota"
@@ -91,7 +92,8 @@ def create_job(payload: JobInput, response: Response) -> JobAccepted:
 
 
 @app.get("/jobs/{job_id}", response_model_exclude_none=True)
-def get_job(job_id: UUID) -> JobDone | JobState:
+def get_job(job_id: UUID, response: Response) -> JobDone | JobState:
+    response.headers["Cache-Control"] = "no-store"
     with db.connect("api") as database:
         job = saga.get(database, job_id)
     if job is None:

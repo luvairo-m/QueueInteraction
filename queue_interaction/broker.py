@@ -72,7 +72,7 @@ def relay_once(database: Connection, channel: BlockingChannel) -> bool:
         if row is None:
             return False
         publish(channel, row["destination"], json.dumps(row["payload"]), row["id"], row["event_type"])
-        database.execute("UPDATE outbox SET published_at = now() WHERE id = %s", (row["id"],))
+        database.execute("UPDATE outbox SET published_at = clock_timestamp() WHERE id = %s", (row["id"],))
         return True
 
 
@@ -103,8 +103,7 @@ def dispatch(service: db.Service, handler: Handler, event_id: UUID, message: Mes
             log.info("Duplicate %s for %s", event_id, message.id)
 
 
-def run(service: db.Service, queue: str, types: tuple[type[Message], ...],
-        handler: Handler, stop: Event) -> None:
+def make_receiver(service: db.Service, queue: str, types: tuple[type[Message], ...], handler: Handler):
     contracts = {model.__name__: model for model in types}
 
     def receive(channel, delivery, properties, body):
@@ -119,6 +118,12 @@ def run(service: db.Service, queue: str, types: tuple[type[Message], ...],
         dispatch(service, handler, event_id, message)
         channel.basic_ack(delivery.delivery_tag)
 
+    return receive
+
+
+def run(service: db.Service, queue: str, types: tuple[type[Message], ...],
+        handler: Handler, stop: Event) -> None:
+    receive = make_receiver(service, queue, types, handler)
     publisher = Thread(target=relay, args=(service, stop), daemon=True)
     publisher.start()
     try:

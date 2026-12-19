@@ -1,3 +1,4 @@
+import json
 import multiprocessing
 import os
 import unittest
@@ -132,6 +133,59 @@ class SagaTests(unittest.TestCase):
         self.assertEqual(self.row("SELECT status FROM worker.reports")["status"], "INVALIDATED")
         self.assertEqual(self.row("SELECT count(*) AS n FROM worker.outbox")["n"], 1)
 
+    def test_cancel_before_publication_ignores_late_results(self):
+        self.reserve()
+        completed = JobCompleted(id=self.job, result=check_csv(CSV), completed_at=datetime.now(timezone.utc))
+        self.twice(completed)
+        self.assertEqual(self.status().status, "PROCESSED")
+        self.cancel()
+        self.twice(ReportReady(id=self.job))
+        self.twice(JobFailed(id=self.job, error="late failure"))
+        self.assertEqual(self.status().status, "COMPENSATING")
+        self.quota(1, 0)
+        self.twice(ReportInvalidated(id=self.job))
+        self.twice(completed)
+        self.twice(ReportReady(id=self.job))
+        self.assertEqual(self.status().status, "CANCELLED")
+        self.quota(0, 0)
+        self.assertIsNone(self.row("SELECT result FROM jobs WHERE id = %s", self.job)["result"])
+        self.assertIsNone(self.row("SELECT 1 FROM outbox WHERE event_type = 'ReportPublished'"))
+
+    def test_invalid_deliveries_do_not_block_next_message(self):
+        self.reserve()
+        bad_result = {
+            "id": str(self.job), "completedAt": "2026-01-01T00:00:00Z",
+            "result": {"rows": 1, "duplicateRows": 0, "missingByColumn": {"a\x00b": 0}},
+        }
+        with broker.connect() as connection:
+            channel = connection.channel()
+            channel.confirm_delivery()
+            queue = channel.queue_declare(queue="", exclusive=True).method.queue
+            for service, types, handler, invalid, valid in (
+                ("api", saga.EVENTS, saga.handle,
+                 [("JobCompleted", bad_result), ("JobFailed", {"error": "bad\x00error"})],
+                 JobFailed(id=self.job, error="No rows")),
+                ("worker", (QuotaReserved, CancellationRequested), worker.handle,
+                 [("QuotaReserved", {"csv": "a\x00b\n1"})], CancellationRequested(id=self.job)),
+            ):
+                receive = broker.make_receiver(service, queue, types, handler)
+                for kind, payload in invalid:
+                    body = json.dumps({**payload, "id": str(self.job)})
+                    broker.publish(channel, queue, body, uuid4(), kind)
+                broker.publish(channel, queue, valid.model_dump_json(), uuid4(), type(valid).__name__)
+                for _ in range(len(invalid) + 1):
+                    delivery, props, body = channel.basic_get(queue)
+                    self.assertIsNotNone(delivery)
+                    receive(channel, delivery, props, body)
+            # Closing the channel would requeue any unacknowledged deliveries.
+            channel.close()
+            self.assertIsNone(connection.channel().basic_get(queue)[0])
+        self.assertEqual(self.status().status, "COMPENSATING")
+        self.assertEqual(self.status().error, "No rows")
+        self.assertEqual(self.row("SELECT status FROM worker.reports")["status"], "INVALIDATED")
+        self.assertEqual(self.row("SELECT count(*) AS n FROM processed")["n"], 2)
+        self.assertEqual(self.row("SELECT count(*) AS n FROM worker.processed")["n"], 1)
+
     def test_rollback_includes_processed_and_outbox(self):
         event_id, event = uuid4(), JobCreated(id=self.job)
 
@@ -167,17 +221,18 @@ class SagaTests(unittest.TestCase):
             self.assertEqual(child.exitcode, 17)
             self.assertIsNone(self.row("SELECT published_at FROM worker.outbox")["published_at"])
             with db.connect("worker") as conn:
+                before_publish = conn.execute("SELECT clock_timestamp() AS t").fetchone()["t"]
                 self.assertTrue(broker.relay_once(conn, channel))
                 self.assertFalse(broker.relay_once(conn, channel))
             outbox = self.row("SELECT id, published_at FROM worker.outbox")
-            self.assertIsNotNone(outbox["published_at"])
+            self.assertGreaterEqual(outbox["published_at"], before_publish)
+            receive = broker.make_receiver("api", queue, saga.EVENTS, saga.handle)
             for _ in range(2):
                 delivery, props, body = channel.basic_get(queue)
                 self.assertIsNotNone(delivery)
                 self.assertEqual(UUID(props.message_id), outbox["id"])
                 self.assertEqual(props.type, "JobCompleted")
-                broker.dispatch("api", saga.handle, UUID(props.message_id), JobCompleted.model_validate_json(body))
-                channel.basic_ack(delivery.delivery_tag)
+                receive(channel, delivery, props, body)
                 self.assertEqual(self.status().status, "PROCESSED")
             self.assertIsNone(channel.basic_get(queue)[0])
         self.assertEqual(self.row("SELECT count(*) AS n FROM processed WHERE event_type='JobCompleted'")["n"], 1)

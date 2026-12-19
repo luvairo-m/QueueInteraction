@@ -3,9 +3,9 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
-from .csv_check import CsvCheckResult, read_csv
+from .csv_check import CsvCheckResult, StoredText, read_csv
 
-CsvText = Annotated[str, Field(min_length=1, max_length=65_536)]
+CsvText = Annotated[StoredText, Field(min_length=1, max_length=65_536)]
 
 
 class JobInput(BaseModel):
@@ -16,8 +16,6 @@ class JobInput(BaseModel):
     @field_validator("csv")
     @classmethod
     def validate_csv(cls, text: str) -> str:
-        if "\x00" in text:
-            raise ValueError("CSV cannot contain NUL")
         _, rows = read_csv(text)
         for _ in rows:
             pass
@@ -48,7 +46,7 @@ class JobCompleted(Message):
 
 
 class JobFailed(Message):
-    error: str
+    error: StoredText
 
 
 class ReportReady(Message):
@@ -72,7 +70,7 @@ class JobCancelled(Message):
 
 
 class JobRejected(Message):
-    error: str
+    error: StoredText
 
 
 class JobDone(JobCompleted):
