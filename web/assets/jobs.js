@@ -30,12 +30,13 @@ export async function submitJob(csv) {
   return { id, elapsed: Math.round(performance.now() - started) };
 }
 
-export async function waitForResult(jobUrl) {
+export async function waitForResult(jobUrl, onProgress) {
   const deadline = performance.now() + POLL_TIMEOUT_MS;
   while (performance.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
     const job = await requestJson(jobUrl, { cache: "no-store" });
-    if (job.status === "DONE") return job.result;
+    if (["DONE", "CANCELLED", "FAILED"].includes(job.status)) return job;
+    onProgress(job.status);
   }
   throw new Error("Polling timed out");
 }

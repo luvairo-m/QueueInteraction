@@ -1,13 +1,39 @@
-x-broker-environment: &broker-environment
-  RABBITMQ_HOST: rabbitmq
-  RABBITMQ_DEFAULT_USER: queue_demo
-  RABBITMQ_DEFAULT_PASS: queue_demo
+name: queueinteraction12
+
+x-application: &application
+  environment: &environment
+    RABBITMQ_HOST: rabbitmq
+    RABBITMQ_DEFAULT_USER: queue_demo
+    RABBITMQ_DEFAULT_PASS: queue_demo
+    DATABASE_URL: postgresql://queue_demo:queue_demo@postgres/jobs
+  depends_on:
+    rabbitmq:
+      condition: service_healthy
+    postgres:
+      condition: service_healthy
+  restart: on-failure
 
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: jobs
+      POSTGRES_USER: queue_demo
+      POSTGRES_PASSWORD: queue_demo
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "queue_demo", "-d", "jobs", "-h", "127.0.0.1"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
   rabbitmq:
     image: rabbitmq:4.4.1-management
     hostname: rabbitmq
-    environment: *broker-environment
+    environment:
+      RABBITMQ_DEFAULT_USER: queue_demo
+      RABBITMQ_DEFAULT_PASS: queue_demo
     ports:
       - "127.0.0.1:15672:15672"
     volumes:
@@ -19,13 +45,14 @@ services:
       retries: 20
 
   api:
+    <<: *application
+    image: queueinteraction-api:lecture-12
     build:
       context: .
       target: api
-    environment: *broker-environment
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
+    environment:
+      <<: *environment
+      JOB_QUOTA: ${JOB_QUOTA:-100}
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
@@ -35,18 +62,24 @@ services:
       retries: 15
 
   worker:
+    <<: *application
+    image: queueinteraction-worker:lecture-12
     build:
       context: .
       target: worker
-    environment:
-      <<: *broker-environment
-      DEMO_PAUSE_BEFORE_ACK: ${DEMO_PAUSE_BEFORE_ACK:-0}
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
+
+  tests:
+    <<: *application
+    profiles: [test]
+    image: queueinteraction-api:lecture-12
+    build:
+      context: .
+      target: api
+    restart: "no"
     volumes:
-      - worker-results:/var/lib/queue-interaction/results
+      - ./tests:/app/tests:ro
+    command: python -m unittest discover -s tests -v
 
 volumes:
   rabbitmq-data:
-  worker-results:
+  postgres-data:

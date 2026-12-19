@@ -1,117 +1,235 @@
-# QueueInteraction · проверка CSV через RabbitMQ
+# QueueInteraction · ДЗ-12
 
-Сервис A принимает CSV по HTTP. Сервис B получает задачу из очереди `tasks`, ждёт 2,5 секунды и считает строки, дубликаты и пропуски. Затем он отправляет `JobCompleted(id, result, completedAt)` в очередь `results`. Сервис A читает событие и сохраняет результат в памяти.
+CSV Lab проверяет CSV через RabbitMQ. Сервис A (FastAPI) принимает задачу, резервирует одну проверку из общей квоты и публикует отчёт. Сервис B (Worker) считает строки, дубликаты и пропуски. Пользователь получает отчёт через HTTP и может его отозвать. В этом случае проверка возвращается в квоту.
 
-### Маршрут задачи
+## Запуск и проверка
 
-![Маршрут задачи. API отправляет задачу через очередь tasks в Worker. Worker возвращает результат через очередь results в API.](docs/job-route.png)
-
-## Запуск
-
-Запустите Docker с Compose v2 и выполните из корня проекта одну команду:
+Запустите Docker Compose v2 из корня ветки `lecture-12`. Если запущено ДЗ-10, сначала освободите порты 8000 и 15672. Имя проекта ДЗ-12 — `queueinteraction12`, поэтому очереди и тома двух версий разделены.
 
 ```bash
 docker compose up --build -d --wait
+docker compose run --rm tests
+docker compose run --rm tests python tests/smoke.py http://api:8000
 ```
 
-- [CSV Lab](http://localhost:8000/) - демонстрационная страница проверки CSV.
-- [Swagger UI](http://localhost:8000/docs) позволяет отправить запросы к API вручную.
-- [RabbitMQ Management](http://localhost:15672/#/queues) показывает очереди `tasks` и `results`. Логин и пароль - `queue_demo`.
-- `docker compose down` останавливает проект. Для следующего запуска используйте ту же команду запуска.
-
-## Проверка в браузере
-
-Откройте [CSV Lab](http://localhost:8000/), нажмите **Подставить пример**, затем **Проверить CSV**. Панель результата сразу покажет `HTTP 202`, время ответа и ID задачи. Через несколько секунд `ACCEPTED` сменится на `DONE`. Для примера получится 4 строки, 1 дубликат и 2 пропуска, по одному в `email` и `city`.
-
-Страницу отдаёт FastAPI. Она вызывает `POST /jobs` и опрашивает `GET /jobs/{id}` каждые полсекунды, пока задача выполняется. По ID задачи можно открыть ответ API. [Снимок страницы с результатом](docs/csv-lab.jpg)
-
-## Запрос через curl
-
-В [examples/job.json](examples/job.json) четыре строки данных, одна повторная строка и по одному пропуску в `email` и `city`. CSV передаётся строкой в поле `csv` и использует запятые как разделители. В заголовке нужны уникальные имена колонок. Пустые строки пропускаются, а пустые ячейки и ячейки из одних пробелов считаются пропусками. Каждое повторение полной строки после первого считается дубликатом.
+Откройте [CSV Lab](http://localhost:8000/), нажмите **Подставить пример**, затем **Проверить CSV**. [Пример](examples/job.json) даёт 4 строки, 1 дубликат и 2 пропуска, по одному в `email` и `city`. Worker имитирует длительную проверку задержкой 2,5 секунды. В [Swagger UI](http://localhost:8000/docs) можно проверить квоту и отменить задачу. В [RabbitMQ Management](http://localhost:15672/#/queues) логин и пароль `queue_demo`.
 
 ```bash
-reply=$(curl -fsS -w '\nHTTP %{http_code}, %{time_total} s\n' \
-  -H 'Content-Type: application/json' --data-binary @examples/job.json \
-  http://localhost:8000/jobs)
-printf '%s\n' "$reply"
-id=$(printf '%s\n' "$reply" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+curl -i -H "Content-Type: application/json" --data-binary @examples/job.json http://localhost:8000/jobs
+curl http://localhost:8000/quota
+```
 
-curl -fsS "http://localhost:8000/jobs/$id"; printf '\n'
-sleep 3
-curl -fsS "http://localhost:8000/jobs/$id"; printf '\n'
+В ответ на `POST /jobs` придут `202 Accepted`, заголовок `Location: /jobs/{id}` и JSON с `id` и `status: ACCEPTED`. Подставьте этот UUID вместо `JOB_ID`.
+
+```bash
+curl http://localhost:8000/jobs/JOB_ID
+curl -X DELETE http://localhost:8000/jobs/JOB_ID
+curl http://localhost:8000/jobs/JOB_ID
 ```
 
 <details>
-<summary>Тот же сценарий в PowerShell</summary>
+<summary>Полный пример PowerShell</summary>
 
 ```powershell
-$reply = curl.exe -fsS -w '\nHTTP %{http_code}, %{time_total} s\n' `
-  -H 'Content-Type: application/json' --data-binary '@examples/job.json' `
-  http://localhost:8000/jobs
-$reply
-$id = ($reply[0] | ConvertFrom-Json).id
-
-curl.exe -fsS "http://localhost:8000/jobs/$id"
-Start-Sleep -Seconds 3
-curl.exe -fsS "http://localhost:8000/jobs/$id"
+$api = 'http://localhost:8000'
+$job = Invoke-RestMethod "$api/jobs" -Method Post -ContentType application/json -InFile examples/job.json
+$url = "$api/jobs/$($job.id)"
+$job
+Start-Sleep -Seconds 5
+Invoke-RestMethod $url | ConvertTo-Json
+Invoke-RestMethod "$api/quota"
+Invoke-RestMethod $url -Method Delete
+Start-Sleep -Seconds 2
+Invoke-RestMethod $url
+Invoke-RestMethod "$api/quota"
 ```
 
 </details>
 
-Пример ответа `POST /jobs` и времени запроса:
+| Что проверить | Как воспроизвести | Что увидит клиент |
+|---|---|---|
+| Успех | Отправить пример | `DONE`, `result`, `completedAt`. Одна единица переходит из `reserved` в `spent` |
+| Ошибка до старта саги | Передать `{"csv":"a,a"}` | `422`, задача не создаётся |
+| Ошибка после резерва | Передать `{"csv":"a,b"}`, только заголовок | `202`, затем `FAILED` с причиной `CSV has no data rows`. Резерв освобождён |
+| Отмена или отзыв | Вызвать `DELETE /jobs/{id}` во время обработки или после `DONE` | `202`, доступ закрыт сразу. После компенсации `CANCELLED`, квота восстановлена |
+| Нет свободных проверок | Задать `JOB_QUOTA=0` при первом запуске с чистой БД | `FAILED` с причиной `Quota exhausted`. Задача в B не отправляется |
 
-```text
-{"id":"290fb367-27c6-4094-a859-898c8ecc9bcb","status":"ACCEPTED"}
-HTTP 202, 0.215 s
+`GET /quota` показывает `capacity`, `reserved`, `spent` и `available = capacity − reserved − spent`. Учебная квота едина для всех клиентов. По умолчанию это 100 проверок. `JOB_QUOTA` задаёт начальную ёмкость один раз. Повторный запуск сохраняет баланс. Неизвестный UUID возвращает `404`. Остановка с сохранением данных — `docker compose down`.
+
+## Сага, outbox, идемпотентность
+
+### Оркестрация
+
+У саги два участника, API и Worker. API уже отвечает за доступ к отчёту и квоту, поэтому он же определяет следующий шаг и запускает компенсации. У операции три развилки — нехватка квоты, ошибка проверки и отмена клиентом до или после публикации. Оркестрация позволяет проверять все переходы в [одном месте](queue_interaction/saga.py), а Worker знает только о подготовке и аннулировании отчёта.
+
+```mermaid
+sequenceDiagram
+    actor C as Клиент
+    participant A as API · оркестратор
+    participant Q as RabbitMQ
+    participant B as Worker
+    C->>A: POST /jobs
+    A->>A: TX · задача ACCEPTED + outbox JobCreated
+    A-->>C: 202 + Location после COMMIT
+    A->>Q: JobCreated
+    Q->>A: results
+    alt Квота исчерпана
+        A->>A: TX · FAILED + outbox JobRejected
+    else Есть свободная проверка
+        A->>A: TX · резерв + RESERVED + outbox QuotaReserved
+        A->>Q: QuotaReserved
+        Q->>B: tasks
+        alt Есть строки данных
+            B->>B: TX · отчёт PREPARED + outbox JobCompleted
+            B->>Q: JobCompleted
+            Q->>A: results
+            A->>A: TX · PROCESSED + outbox ReportReady
+            A->>Q: ReportReady
+            Q->>A: results
+            A->>A: TX · списание + DONE + outbox ReportPublished
+            C->>A: GET /jobs/id
+            A-->>C: Отчёт
+        else Проверка отклонена
+            B->>B: TX · FAILED + outbox JobFailed
+            B->>Q: JobFailed
+            Q->>A: results
+        end
+        opt JobFailed или DELETE после резерва
+            A->>A: TX · COMPENSATING + outbox CancellationRequested
+            A->>Q: CancellationRequested
+            Q->>B: tasks
+            B->>B: TX · INVALIDATED + outbox ReportInvalidated
+            B->>Q: ReportInvalidated
+            Q->>A: results
+            A->>A: TX · возврат квоты + финальный статус и outbox
+        end
+    end
 ```
 
-Сразу после отправки `GET /jobs/{id}` обычно показывает `ACCEPTED`. Через три секунды при свободной очереди тот же запрос вернёт `200 OK` с результатом:
+Каждая `TX` — отдельная локальная транзакция PostgreSQL. Стрелки в RabbitMQ означают работу релея после коммита. У A и B отдельные схемы `api` и `worker` в одном экземпляре PostgreSQL. Во время выполнения саги сервисы обмениваются сообщениями, каждый пишет только в свою схему.
 
-```json
-{
-  "id": "290fb367-27c6-4094-a859-898c8ecc9bcb",
-  "result": {"rows": 4, "duplicateRows": 1, "missingByColumn": {"name": 0, "email": 1, "city": 1}},
-  "completedAt": "2026-11-25T10:00:03Z",
-  "status": "DONE"
-}
+| Шаг | Локальная транзакция | Событие-факт | Компенсация | Видимое состояние |
+|---|---|---|---|---|
+| 1. Принять CSV | A создаёт задачу и запись outbox | `JobCreated` | До резерва очистить CSV и закрыть задачу. При отказе в квоте сохранить причину | `ACCEPTED` |
+| 2. Зарезервировать проверку | A условно увеличивает `reserved`, меняет статус, переносит CSV в outbox | `QuotaReserved` | После подтверждения B уменьшить `reserved` на 1 | `RESERVED` |
+| 3. Проверить CSV | B сохраняет отчёт или причину ошибки и запись outbox | `JobCompleted` или `JobFailed` | B очищает данные отчёта и оставляет отметку `INVALIDATED`, в том числе для запоздалой задачи | В B `PREPARED` или `FAILED`, в API пока `RESERVED` |
+| 4. Подготовить публикацию | A сохраняет закрытую копию отчёта и запись outbox | `ReportReady` | Очистить копию и время завершения | `PROCESSED`, результат ещё скрыт |
+| 5. Опубликовать | A переносит единицу из `reserved` в `spent`, открывает отчёт и пишет outbox | `ReportPublished` | Отозвать доступ и вернуть списание в резерв, затем выполнить компенсации шагов 4–1 | `DONE`, отчёт доступен |
+
+`DELETE` до резерва сразу даёт `CANCELLED`. После резерва A переводит задачу в `COMPENSATING` и отправляет `CancellationRequested`. B аннулирует отчёт и отвечает `ReportInvalidated`. Только после этого A освобождает резерв. Для ошибки итогом будет `FAILED` и `JobRejected`, для отмены — `CANCELLED` и `JobCancelled`. Отзыв закрывает дальнейшую выдачу отчёта, но уже скачанную копию удалить у клиента невозможно.
+
+В `tasks` идут `QuotaReserved` и `CancellationRequested`. В `results` идут ответы B и события самого A, включая `JobCreated` и `ReportReady`, которые запускают следующие локальные транзакции. Терминальные уведомления A регистрирует в `processed` для истории. Короткие промежуточные состояния могут пройти между двумя опросами HTTP.
+
+### Transactional outbox
+
+В ДЗ-10 есть две точки двойной записи.
+
+- [B, worker.py, строки 37–53](https://github.com/luvairo-m/QueueInteraction/blob/a10ef9c2ef5fa71af340c7dead28608ad024e43b/queue_interaction/worker.py#L37-L53) сначала выполнял `store.save`, затем `publish` для `JobCompleted`. При сбое между действиями файл уже есть, события ещё нет. Повторная доставка задачи помогала восстановить отправку. При сбое после публикации до ACK получался дубль.
+- [A, api.py, строки 105–119](https://github.com/luvairo-m/QueueInteraction/blob/a10ef9c2ef5fa71af340c7dead28608ad024e43b/queue_interaction/api.py#L105-L119) регистрировал задачу в памяти и вызывал `publish_confirmed`. При потере подтверждения удалял задачу, хотя брокер мог принять сообщение.
+
+В ДЗ-12 факт и исходящее событие записываются **в одной транзакции на одном соединении**. К примеру, [B](queue_interaction/worker.py) вставляет строку `reports` и вызывает [enqueue](queue_interaction/db.py) до выхода из контекста соединения. Если запись outbox не удалась, откатятся и отчёт, и отметка входящего сообщения. HTTP 202 теперь означает, что A зафиксировал задачу и `JobCreated` в PostgreSQL. При временной недоступности брокера после старта можно продолжать принимать задачи.
+
+```mermaid
+flowchart TD
+    Input["Входящее сообщение"] --> Claim
+    subgraph TX["Одна транзакция PostgreSQL у получателя"]
+        Claim{"Новая запись processed?"}
+        Claim -->|Да| Fact["Изменить jobs и quota в A или reports в B"]
+        Fact --> Event["INSERT в локальную outbox"]
+        Event --> Commit["COMMIT"]
+        Claim -->|Дубль| Commit
+    end
+    Commit --> Ack["ACK входящего сообщения"]
+    Commit --> Poll["Релей выбирает неопубликованную строку"]
+    Poll --> Publish["RabbitMQ · publish с тем же message_id"]
+    Publish --> Confirm{"Получен publisher confirm?"}
+    Confirm -->|Да| Mark["UPDATE published_at и COMMIT"]
+    Confirm -->|Нет| Retry["Откат транзакции релея"]
+    Publish -. Сбой до отметки .-> Retry
+    Retry --> Poll
 ```
 
-`202 Accepted` означает, что RabbitMQ подтвердил публикацию задачи. HTTP-запрос завершается до обработки, а заголовок `Location` указывает на адрес для проверки статуса. Некорректный CSV возвращает `422`, неизвестный UUID - `404`. При `503` публикация осталась без подтверждения. Повторный `POST` создаёт новый UUID.
+[Схема outbox и processed](queue_interaction/schema.sql) одинакова в обоих сервисах. [Таблицы A](queue_interaction/api.sql) и [таблица B](queue_interaction/worker.sql) хранят бизнес-состояние.
 
-## Что происходит при сбое
+| Поле outbox | Тип | Значение |
+|---|---|---|
+| `id` | UUID, PK | Уникальный идентификатор события, он же AMQP `message_id` |
+| `job_id` | UUID | Общий идентификатор саги, в JSON это `id` |
+| `event_type` | text | Имя контракта, в AMQP это `type` |
+| `destination` | text | Очередь для отправки |
+| `payload` | jsonb | Содержимое сообщения |
+| `created_at` | timestamptz | Время добавления |
+| `published_at` | timestamptz, nullable | Время отметки после подтверждения |
 
-Обработчик отправляет ручной `ACK` в `tasks` после того, как RabbitMQ подтверждает публикацию `JobCompleted` в `results`. Если соединение закрывается до `ACK`, брокер возвращает задачу в очередь. Это доставка **at-least-once**. Очереди и сообщения сохраняются на диске RabbitMQ. [Подтверждения в RabbitMQ](https://www.rabbitmq.com/docs/confirms)
+[Релей](queue_interaction/broker.py) работает отдельным потоком в каждом сервисе.
 
-Перед публикацией B сохраняет событие в файл по UUID в томе `worker-results`. При повторной доставке B читает этот файл и отправляет то же событие с прежним `completedAt`. Если процесс упал до записи файла, B вычислит результат заново. A применяет только первое событие для известного UUID. При перезапуске A его HTTP-история сбрасывается, поскольку хранится в памяти.
+1. В новой транзакции читает одну строку с `published_at IS NULL` по `created_at, id` с блокировкой `FOR UPDATE SKIP LOCKED`. При пустой выборке ждёт 250 мс.
+2. Отправляет persistent-сообщение в durable-очередь с `mandatory=True` и publisher confirms. Блокировка сохраняется до ответа брокера.
+3. После подтверждения обновляет `published_at` и фиксирует транзакцию. При потере соединения неподтверждённая строка остаётся для повтора.
+4. Если процесс погиб после публикации до коммита отметки, при перезапуске уйдёт тот же `message_id`. Это доставка **at-least-once**.
 
-### Демонстрация повторной доставки
+### Идемпотентность
 
-1. Включите паузу между публикацией результата и `ACK`.
+Ключ доставки — `(consumer, event_id)`, первичный ключ `processed`. В [dispatch](queue_interaction/broker.py) сначала выполняется `INSERT ... ON CONFLICT DO NOTHING`. Если вставлено ноль строк, повтор пропускается. Обработчик и регистрация доставки фиксируются вместе. ACK отправляется после успешного выхода из транзакции. При сбое до коммита соединение закрывается, и RabbitMQ может доставить сообщение снова.
 
-   ```bash
-   DEMO_PAUSE_BEFORE_ACK=60 docker compose up -d --force-recreate worker
-   docker compose logs -f worker
-   ```
+| Повтор | Бизнес-эффект |
+|---|---|
+| A получает `JobCompleted` дважды | Только из `RESERVED` можно перейти в `PROCESSED`. Появляется один `ReportReady`. Повтор не меняет отчёт и `completedAt` |
+| A получает `JobFailed` дважды | Один переход из `RESERVED` в `COMPENSATING`. Повтор ошибки или `ReportInvalidated` не возвращает квоту второй раз |
+| A получает запоздалый результат после отмены | Блокировка строки задачи и проверка статуса не дают вновь открыть отчёт. При конкуренции успеха и ошибки принимается первый допустимый переход |
+| B получает повторную задачу | B отправляет `JobCompleted` и `JobFailed` в `results`. Сам B читает `tasks`. Повтор `QuotaReserved` отсекается по идентификатору события и PK `reports.job_id`. Повторная публикация сохранённого события — обязанность релея |
+| B получает отмену раньше задачи | UPSERT создаёт отметку `INVALIDATED`. Опоздавшая задача не перезапишет её. Повторная отмена не создаст второе подтверждение |
+| Событие результата ошибочно попало в `tasks` | У B нет такого входного контракта. Сообщение отклоняется без повторной постановки |
 
-   В PowerShell выполните `$env:DEMO_PAUSE_BEFORE_ACK = '60'` отдельной строкой перед `docker compose up -d --force-recreate worker`.
+Защита по статусу и уникальному `job_id` действует и при новом `event_id` для того же шага. Повтор самого HTTP POST создаёт новую задачу с новым UUID. Блокировка общей квоты реализована условным `UPDATE`, поэтому два запроса не смогут занять последнее место одновременно.
 
-2. В другом терминале отправьте пример из раздела выше. Дождитесь строки `Result confirmed for …, pausing 60s before ACK`. В RabbitMQ Management у очереди `tasks` будет `Unacked = 1`.
+## Проверка трёх уровней
 
-   ![Очереди tasks и results до ACK. У tasks Ready = 0, Unacked = 1.](docs/rabbitmq-before-ack.jpg)
+### Уровни 1 и 2. Повторы и сбой релея
 
-3. Завершите B и обновите страницу очередей. У `tasks` будет `Ready = 1` и `Unacked = 0`. API уже может показывать `DONE`, потому что B успел опубликовать событие.
+[Шесть интеграционных тестов](tests/test_saga.py) запускаются командой `docker compose run --rm tests` после сборки. Тесты создают временную базу со случайным именем на экземпляре PostgreSQL из Compose и отдельную эксклюзивную очередь RabbitMQ. Для запуска используется учебная роль с правом создания базы.
 
-   ```bash
-   docker compose kill -s SIGKILL worker
-   ```
+- `test_completed_twice_one_charge_and_revocation` проверяет повтор результата, неизменность времени, одно списание и отзыв.
+- `test_failed_twice_one_refund` проверяет повтор ошибки и однократное освобождение резерва.
+- `test_last_slot_is_reserved_once` запускает две конкурирующие заявки на последнее место.
+- `test_early_cancellation_and_late_task` проверяет отмену до резервирования и запоздалую доставку в B.
+- `test_rollback_includes_processed_and_outbox` прерывает обработку до COMMIT и проверяет откат всех трёх записей и успешный повтор.
+- `test_relay_crash_after_publish_before_mark` запускает релей в дочернем процессе и завершает его через `os._exit(17)` сразу после настоящего publisher confirm. У строки остаётся `published_at IS NULL`. Новый запуск релея публикует вторую копию. Тест получает из RabbitMQ два сообщения с одним UUID, передаёт их обработчику A и проверяет один `ReportReady` и одно списание.
 
-   ![Очереди tasks и results после SIGKILL. У tasks Ready = 1, Unacked = 0.](docs/rabbitmq-after-sigkill.jpg)
+[Сквозная проверка](tests/smoke.py) использует работающий HTTP API. На время проверки нужна одна свободная единица квоты и отсутствие параллельных изменений баланса. Скрипт проверяет 404, 422, 202 и Location, ошибку B, результат из примера, отмену до и после публикации и восстановление исходного баланса. В истории остаются тестовые задачи.
 
-4. Запустите B снова. Логи покажут `redelivered=True`, `Reusing saved result` и `ACK` для того же UUID. Очередь опустеет, а `completedAt` в API сохранится.
+Для проверки недоступности брокера после старта выполните `docker compose stop rabbitmq`, отправьте пример и проверьте `ACCEPTED`. Следующий запрос покажет `JobCreated` без отметки публикации.
 
-   ```bash
-   docker compose start worker
-   docker compose logs --tail=12 worker
-   ```
+```bash
+docker compose exec postgres psql -U queue_demo jobs -c "SELECT job_id, event_type, published_at FROM api.outbox WHERE published_at IS NULL"
+docker compose start rabbitmq
+```
 
-5. Верните обычный режим командой `DEMO_PAUSE_BEFORE_ACK=0 docker compose up -d --force-recreate worker`. В PowerShell сначала выполните `$env:DEMO_PAUSE_BEFORE_ACK = '0'`, затем `docker compose up -d --force-recreate worker`.
+После восстановления брокера тот же UUID дойдёт до `DONE`. Командой `docker compose restart api worker` можно проверить сохранность отчёта после перезапуска обоих приложений.
+
+### Уровень 3. Kubernetes
+
+[Семь манифестов Kompose](k8s/generated/) получены из исходного Compose ДЗ-10. [Инструкция и таблица ручных правок](k8s/README.md) объясняют порты Service, пробы, замену `depends_on` и внешний доступ. Для ДЗ-12 используется `kubectl apply -k k8s`. Проверка проведена в локальном kind, включая сквозной тест через `port-forward`.
+
+## Ограничения демонстрации
+
+Проект предназначен для локального запуска. Нет аутентификации, индивидуальных балансов, автоматического удаления истории, DLQ и тайм-аута саги. Пока B недоступен, отмена после резерва ждёт его подтверждения. Отзыв отчёта закрывает HTTP-доступ, но содержимое старых событий остаётся в outbox, включая исходный CSV. Используйте учебные данные. Для постоянной эксплуатации понадобятся разграничение доступа, хранение секретов и сроки очистки таблиц.
+
+## Использование LLM
+
+Автор выбрал сценарий с резервированием квоты и публикацией отчёта, ветку `lecture-12` и все три уровня. Codex проанализировал ДЗ-10, изменил Python-код и интерфейс, добавил PostgreSQL, релей, обработчики, тесты, схемы и документацию, выполнил конвертацию и проверку в Docker Compose и kind. Исходные YAML сгенерировал Kompose. Правки поверх генерации агент оформил в Kustomize. Отдельных ручных правок автора в этом сеансе не было.
+
+<details>
+<summary>Итоговые промпты</summary>
+
+Первый запрос сопровождался условием ДЗ-12 и критериями приёмки.
+
+> Привет! Проанализируй действующий код в репозитории QueueInteraction. Правда ли что на его основе можно выполнить следующее задание.
+
+В приложенном условии требовались таблица саги из трёх и более шагов с компенсациями, схема и обоснование выбора координации, разбор двойной записи ДЗ-10, outbox и идемпотентность. Дополнительные уровни включали обработку повторов с тестом, транзакционную запись в БД с тестом падения релея и конвертацию Compose в Kubernetes.
+
+Запрос на реализацию
+
+> Давай тогда создадим отдельную ветку для ДЗ-12 и выполним задание полностью, включая все три дополнительных уровня. За основу возьмём предложенный тобой сценарий с резервированием квоты и публикацией отчёта. Создай ветку lecture-12 и работай в ней. После выполнения проверь работоспособность и полное выполнение требований домашнего задания (включая написание кода).
+
+</details>

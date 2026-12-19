@@ -1,0 +1,24 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rabbitmq
+spec:
+  template:
+    spec:
+      containers:
+        - name: rabbitmq
+          ports:
+            - containerPort: 5672
+              name: amqp
+          startupProbe:
+            tcpSocket:
+              port: 5672
+            periodSeconds: 3
+            failureThreshold: 40
+          readinessProbe:
+            tcpSocket:
+              port: 5672
+            periodSeconds: 5
+          livenessProbe:
+            periodSeconds: 30
+            failureThreshold: 3

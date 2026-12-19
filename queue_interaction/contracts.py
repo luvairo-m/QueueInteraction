@@ -16,25 +16,12 @@ class JobInput(BaseModel):
     @field_validator("csv")
     @classmethod
     def validate_csv(cls, text: str) -> str:
+        if "\x00" in text:
+            raise ValueError("CSV cannot contain NUL")
         _, rows = read_csv(text)
         for _ in rows:
             pass
         return text
-
-
-class CsvCheckRequested(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: UUID
-    csv: CsvText
-
-
-class JobCompleted(BaseModel):
-    model_config = ConfigDict(populate_by_name=True)
-
-    id: UUID
-    result: CsvCheckResult
-    completed_at: AwareDatetime = Field(alias="completedAt")
 
 
 class JobAccepted(BaseModel):
@@ -42,5 +29,56 @@ class JobAccepted(BaseModel):
     status: Literal["ACCEPTED"] = "ACCEPTED"
 
 
+class Message(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    id: UUID
+
+
+class JobCreated(Message):
+    pass
+
+
+class QuotaReserved(Message):
+    csv: CsvText
+
+
+class JobCompleted(Message):
+    result: CsvCheckResult
+    completed_at: AwareDatetime = Field(alias="completedAt")
+
+
+class JobFailed(Message):
+    error: str
+
+
+class ReportReady(Message):
+    pass
+
+
+class ReportPublished(Message):
+    pass
+
+
+class CancellationRequested(Message):
+    pass
+
+
+class ReportInvalidated(Message):
+    pass
+
+
+class JobCancelled(Message):
+    pass
+
+
+class JobRejected(Message):
+    error: str
+
+
 class JobDone(JobCompleted):
     status: Literal["DONE"] = "DONE"
+
+
+class JobState(Message):
+    status: Literal["ACCEPTED", "RESERVED", "PROCESSED", "COMPENSATING", "CANCELLED", "FAILED"]
+    error: str | None = None

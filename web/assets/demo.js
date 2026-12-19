@@ -89,9 +89,24 @@ function showResult(result) {
 
 async function pollResult() {
   retry.hidden = true;
-  showState("accepted", "ACCEPTED", "Задача в очереди или уже обрабатывается.");
+  showState("accepted", "ACCEPTED", "Задача сохранена. Ожидаем резервирования квоты.");
   try {
-    showResult(await waitForResult(jobUrl));
+    const messages = {
+      ACCEPTED: "Задача сохранена. Ожидаем резервирования квоты.",
+      RESERVED: "Одна проверка зарезервирована. Обрабатываем CSV.",
+      PROCESSED: "Отчёт подготовлен. Ожидаем публикации.",
+      COMPENSATING: "Отзываем отчёт и освобождаем квоту.",
+    };
+    const job = await waitForResult(jobUrl, status => showState("accepted", status, messages[status]));
+    if (job.status === "DONE") {
+      showResult(job.result);
+    } else {
+      const reason = {
+        "Quota exhausted": "Квота проверок исчерпана.",
+        "CSV has no data rows": "В CSV нет строк данных. Квота возвращена.",
+      };
+      showState("error", job.status, reason[job.error] ?? job.error ?? "Проверка отменена.");
+    }
   } catch (error) {
     if (error.status === 404) {
       showState("error", "Нет задачи", "Задача больше недоступна. Отправьте CSV повторно.");

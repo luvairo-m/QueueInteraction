@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    kompose.cmd: kompose convert -f docker-compose.yml -o k8s/generated/
+    kompose.version: 1.37.0 (fb0539e64)
+  labels:
+    io.kompose.service: worker
+  name: worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      io.kompose.service: worker
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      annotations:
+        kompose.cmd: kompose convert -f docker-compose.yml -o k8s/generated/
+        kompose.version: 1.37.0 (fb0539e64)
+      labels:
+        io.kompose.service: worker
+    spec:
+      containers:
+        - env:
+            - name: DEMO_PAUSE_BEFORE_ACK
+              value: "0"
+            - name: RABBITMQ_DEFAULT_PASS
+              value: queue_demo
+            - name: RABBITMQ_DEFAULT_USER
+              value: queue_demo
+            - name: RABBITMQ_HOST
+              value: rabbitmq
+          image: worker
+          name: worker
+          volumeMounts:
+            - mountPath: /var/lib/queue-interaction/results
+              name: worker-results
+      restartPolicy: Always
+      volumes:
+        - name: worker-results
+          persistentVolumeClaim:
+            claimName: worker-results
