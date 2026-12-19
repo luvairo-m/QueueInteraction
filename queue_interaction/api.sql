@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS quota (
     capacity integer NOT NULL CHECK (capacity >= 0),
     reserved integer NOT NULL DEFAULT 0 CHECK (reserved >= 0),
     spent integer NOT NULL DEFAULT 0 CHECK (spent >= 0),
+
     CHECK (reserved + spent <= capacity)
 );
 

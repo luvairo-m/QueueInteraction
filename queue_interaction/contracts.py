@@ -17,8 +17,10 @@ class JobInput(BaseModel):
     @classmethod
     def validate_csv(cls, text: str) -> str:
         _, rows = read_csv(text)
+
         for _ in rows:
             pass
+
         return text
 
 
@@ -29,6 +31,7 @@ class JobAccepted(BaseModel):
 
 class Message(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
     id: UUID
 
 

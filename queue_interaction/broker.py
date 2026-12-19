@@ -16,6 +16,7 @@ from .contracts import Message
 
 TASKS = "tasks"
 RESULTS = "results"
+
 log = logging.getLogger(__name__)
 
 
@@ -34,6 +35,7 @@ def connect() -> Iterator[pika.BlockingConnection]:
             blocked_connection_timeout=4,
         )
     )
+
     try:
         yield connection
     finally:
@@ -69,10 +71,13 @@ def relay_once(database: Connection, channel: BlockingChannel) -> bool:
             """SELECT * FROM outbox WHERE published_at IS NULL
                ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED"""
         ).fetchone()
+
         if row is None:
             return False
+
         publish(channel, row["destination"], json.dumps(row["payload"]), row["id"], row["event_type"])
         database.execute("UPDATE outbox SET published_at = clock_timestamp() WHERE id = %s", (row["id"],))
+
         return True
 
 
@@ -81,9 +86,11 @@ def relay(service: db.Service, stop: Event) -> None:
         try:
             with connect() as connection, db.connect(service) as database:
                 database.autocommit = True
+
                 channel = connection.channel()
                 declare_queues(channel)
                 channel.confirm_delivery()
+
                 while not stop.is_set():
                     if not relay_once(database, channel):
                         connection.sleep(0.25)
@@ -115,6 +122,7 @@ def make_receiver(service: db.Service, queue: str, types: tuple[type[Message], .
             log.warning("Discarding invalid message on %s", queue)
             channel.basic_reject(delivery.delivery_tag, requeue=False)
             return
+
         dispatch(service, handler, event_id, message)
         channel.basic_ack(delivery.delivery_tag)
 
@@ -124,22 +132,27 @@ def make_receiver(service: db.Service, queue: str, types: tuple[type[Message], .
 def run(service: db.Service, queue: str, types: tuple[type[Message], ...],
         handler: Handler, stop: Event) -> None:
     receive = make_receiver(service, queue, types, handler)
+
     publisher = Thread(target=relay, args=(service, stop), daemon=True)
     publisher.start()
+
     try:
         while not stop.is_set():
             try:
                 with connect() as connection:
                     channel = connection.channel()
                     declare_queues(channel)
+
                     channel.basic_qos(prefetch_count=1)
                     channel.basic_consume(queue, receive, auto_ack=False)
                     log.info("Consuming %s", queue)
+
                     while not stop.is_set() and channel.is_open and channel.consumer_tags:
                         connection.process_data_events(time_limit=0.5)
             except (pika.exceptions.AMQPError, psycopg.Error, OSError):
                 # Closing the connection requeues deliveries without an ACK.
                 log.exception("Consumer disconnected for %s", queue)
+
             stop.wait(1)
     finally:
         stop.set()

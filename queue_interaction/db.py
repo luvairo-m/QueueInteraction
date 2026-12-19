@@ -25,8 +25,10 @@ def initialize(service: Service) -> None:
     with connect(service) as db:
         db.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (service,))
         db.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(service)))
+
         for script in ("schema.sql", f"{service}.sql"):
             db.execute(Path(__file__).with_name(script).read_text(encoding="utf-8"))
+
         if service == "api":
             db.execute(
                 "INSERT INTO quota(capacity) VALUES (%s) ON CONFLICT DO NOTHING",
@@ -36,12 +38,14 @@ def initialize(service: Service) -> None:
 
 def enqueue(db: Connection, destination: str, message: Message) -> UUID:
     event_id = uuid4()
+
     db.execute(
         """INSERT INTO outbox(id, job_id, event_type, destination, payload)
            VALUES (%s, %s, %s, %s, %s)""",
         (event_id, message.id, type(message).__name__, destination,
          Jsonb(message.model_dump(mode="json", by_alias=True))),
     )
+
     return event_id
 
 
