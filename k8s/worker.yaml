@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  template:
+    spec:
+      volumes: null
+      containers:
+        - name: worker
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: DEMO_PAUSE_BEFORE_ACK
+              $patch: delete
+            - name: DATABASE_URL
+              value: postgresql://queue_demo:queue_demo@postgres/jobs
+          volumeMounts: null
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - |
+                  from queue_interaction import db, broker
+                  with db.connect("worker") as conn, broker.connect():
+                      conn.execute("SELECT 1 FROM reports LIMIT 1")
+            timeoutSeconds: 6
+            periodSeconds: 10

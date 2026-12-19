@@ -1,0 +1,50 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - generated/api-deployment.yaml
+  - generated/api-service.yaml
+  - generated/worker-deployment.yaml
+  - generated/rabbitmq-deployment.yaml
+  - generated/rabbitmq-service.yaml
+  - generated/rabbitmq-data-persistentvolumeclaim.yaml
+  - postgres.yaml
+
+images:
+  - name: api
+    newName: queueinteraction-api
+    newTag: lecture-12
+  - name: worker
+    newName: queueinteraction-worker
+    newTag: lecture-12
+
+patches:
+  - path: api.yaml
+  - path: worker.yaml
+  - path: rabbitmq.yaml
+  - target:
+      kind: Service
+      name: rabbitmq
+    patch: |-
+      - op: add
+        path: /spec/ports/-
+        value: {name: amqp, port: 5672, targetPort: 5672}
+  - target:
+      kind: PersistentVolumeClaim
+      name: rabbitmq-data
+    patch: |-
+      - op: replace
+        path: /spec/resources/requests/storage
+        value: 1Gi
+  - target:
+      kind: Deployment
+      name: "api|worker"
+    patch: |-
+      - op: add
+        path: /spec/template/spec/initContainers
+        value:
+          - name: wait-postgres
+            image: postgres:16-alpine
+            command:
+              - sh
+              - -ec
+              - until pg_isready -h postgres -U queue_demo -d jobs; do sleep 2; done

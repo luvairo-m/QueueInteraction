@@ -1,8 +1,13 @@
 import csv
 from collections.abc import Iterator
 from io import StringIO
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
+
+
+# PostgreSQL text and JSONB cannot represent NUL, including in object keys.
+StoredText = Annotated[str, Field(pattern=r"^[^\x00]*$")]
 
 
 class CsvFormatError(ValueError):
@@ -14,7 +19,7 @@ class CsvCheckResult(BaseModel):
 
     rows: int
     duplicate_rows: int = Field(alias="duplicateRows")
-    missing_by_column: dict[str, int] = Field(alias="missingByColumn")
+    missing_by_column: dict[StoredText, int] = Field(alias="missingByColumn")
 
 
 def read_csv(text: str) -> tuple[list[str], Iterator[list[str]]]:

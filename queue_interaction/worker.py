@@ -1,74 +1,67 @@
 import logging
-import os
 import signal
+import time
 from datetime import datetime, timezone
-from functools import partial
-from pathlib import Path
 from threading import Event
 
-import pika
-from pika.adapters.blocking_connection import BlockingChannel
-from pydantic import ValidationError
+from psycopg import Connection
+from psycopg.types.json import Jsonb
 
-from .broker import RESULTS, TASKS, consume, publish
-from .contracts import CsvCheckRequested, JobCompleted
+from . import broker, db
+from .contracts import (
+    CancellationRequested, JobCompleted, JobFailed, Message, QuotaReserved, ReportInvalidated,
+)
 from .csv_check import CsvFormatError, check_csv
-from .result_store import ResultStore
-
-log = logging.getLogger(__name__)
 
 
-def process_task(task: CsvCheckRequested, connection: pika.BlockingConnection) -> JobCompleted:
-    result = check_csv(task.csv)
-    log.info("Processing %s", task.id)
-    connection.sleep(2.5)
+def handle(database: Connection, message: Message) -> None:
+    if isinstance(message, CancellationRequested):
+        # A cancellation may overtake the original task. Keep a tombstone in that case.
+        changed = database.execute(
+            """INSERT INTO reports(job_id, status) VALUES (%s, 'INVALIDATED')
+               ON CONFLICT (job_id) DO UPDATE SET
+                 status = 'INVALIDATED', result = NULL, completed_at = NULL, error = NULL
+               WHERE reports.status <> 'INVALIDATED'""",
+            (message.id,),
+        ).rowcount
 
-    return JobCompleted(id=task.id, result=result, completed_at=datetime.now(timezone.utc))
+        if changed:
+            db.enqueue(database, broker.RESULTS, ReportInvalidated(id=message.id))
 
+        return
 
-def complete_task(
-    task: CsvCheckRequested,
-    channel: BlockingChannel,
-    delivery: pika.spec.Basic.Deliver,
-    store: ResultStore,
-    pause_before_ack: float,
-) -> None:
-    log.info("Received %s redelivered=%s", task.id, delivery.redelivered)
-    event_json = store.load(task.id)
-    computed = event_json is None
+    if not isinstance(message, QuotaReserved):
+        raise ValueError("Unexpected worker message")
 
-    if event_json is None:
-        completed = process_task(task, channel.connection)
-        event_json = completed.model_dump_json(by_alias=True)
-        store.save(task.id, event_json)
-    else:
-        log.info("Reusing saved result for %s", task.id)
+    if database.execute("SELECT 1 FROM reports WHERE job_id = %s", (message.id,)).fetchone():
+        return
 
-    publish(channel, RESULTS, event_json, task.id, "JobCompleted")
-
-    if computed and pause_before_ack > 0:
-        log.info("Result confirmed for %s, pausing %.0fs before ACK", task.id, pause_before_ack)
-        channel.connection.sleep(pause_before_ack)
-
-    channel.basic_ack(delivery.delivery_tag)
-    log.info("ACK %s", task.id)
-
-
-def handle_task(
-    channel: BlockingChannel,
-    delivery: pika.spec.Basic.Deliver,
-    _properties: pika.BasicProperties,
-    body: bytes,
-    *,
-    store: ResultStore,
-    pause_before_ack: float,
-) -> None:
     try:
-        task = CsvCheckRequested.model_validate_json(body)
-        complete_task(task, channel, delivery, store, pause_before_ack)
-    except (ValidationError, CsvFormatError):
-        log.warning("Discarding invalid CsvCheckRequested message")
-        channel.basic_reject(delivery.delivery_tag, requeue=False)
+        result = check_csv(message.csv)
+
+        if not result.rows:
+            raise CsvFormatError("CSV has no data rows")
+    except CsvFormatError as error:
+        event = JobFailed(id=message.id, error=str(error))
+
+        changed = database.execute(
+            """INSERT INTO reports(job_id, status, error) VALUES (%s, 'FAILED', %s)
+               ON CONFLICT DO NOTHING""",
+            (message.id, event.error),
+        ).rowcount
+    else:
+        time.sleep(2.5)  # Simulate the original long-running CSV check.
+
+        event = JobCompleted(id=message.id, result=result, completed_at=datetime.now(timezone.utc))
+
+        changed = database.execute(
+            """INSERT INTO reports(job_id, status, result, completed_at)
+               VALUES (%s, 'PREPARED', %s, %s) ON CONFLICT DO NOTHING""",
+            (message.id, Jsonb(result.model_dump(by_alias=True)), event.completed_at),
+        ).rowcount
+
+    if changed:
+        db.enqueue(database, broker.RESULTS, event)
 
 
 def main() -> None:
@@ -79,11 +72,8 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
 
-    result_dir = Path(os.environ.get("WORKER_RESULT_DIR", "/var/lib/queue-interaction/results"))
-    pause_before_ack = float(os.environ.get("DEMO_PAUSE_BEFORE_ACK", "0"))
-    handle = partial(handle_task, store=ResultStore(result_dir), pause_before_ack=pause_before_ack)
-
-    consume(TASKS, handle, stop, Event(), confirms=True)
+    db.initialize("worker")
+    broker.run("worker", broker.TASKS, (QuotaReserved, CancellationRequested), handle, stop)
 
 
 if __name__ == "__main__":

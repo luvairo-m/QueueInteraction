@@ -1,65 +1,39 @@
 import asyncio
 import json
-import logging
 from contextlib import asynccontextmanager
-from functools import partial
 from pathlib import Path
 from threading import Event, Thread
-from uuid import UUID, uuid4
+from uuid import UUID
 
-import pika
+import psycopg
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
-from pika.adapters.blocking_connection import BlockingChannel
-from pydantic import ValidationError
 from starlette.responses import FileResponse
 from starlette.staticfiles import StaticFiles
 
-from .broker import RESULTS, TASKS, consume, publish_confirmed
-from .contracts import CsvCheckRequested, JobAccepted, JobCompleted, JobDone, JobInput
-from .job_store import JobStore
+from . import broker, db, saga
+from .contracts import JobAccepted, JobDone, JobInput, JobState
 
-log = logging.getLogger("uvicorn.error").getChild("queue")
 project_dir = Path(__file__).resolve().parent.parent
-
-
-def receive_result(
-    channel: BlockingChannel,
-    delivery: pika.spec.Basic.Deliver,
-    _properties: pika.BasicProperties,
-    body: bytes,
-    *,
-    jobs: JobStore,
-) -> None:
-    try:
-        completed = JobCompleted.model_validate_json(body)
-    except ValidationError:
-        log.warning("Discarding invalid JobCompleted message")
-        channel.basic_reject(delivery.delivery_tag, requeue=False)
-        return
-
-    jobs.complete(completed)
-    channel.basic_ack(delivery.delivery_tag)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    stop, ready = Event(), Event()
+    db.initialize("api")
 
-    jobs = JobStore()
-    app.state.jobs = jobs
-    app.state.results_ready = ready
+    stop = Event()
+    consumer = Thread(
+        target=broker.run, args=("api", broker.RESULTS, saga.EVENTS, saga.handle, stop), daemon=True,
+    )
 
-    receive = partial(receive_result, jobs=jobs)
-
-    consumer = Thread(target=consume, args=(RESULTS, receive, stop, ready), daemon=True)
     consumer.start()
+    app.state.consumer = consumer
 
     try:
         yield
     finally:
         stop.set()
-        await asyncio.to_thread(consumer.join, 6)
+        await asyncio.to_thread(consumer.join, 8)
 
 
 app = FastAPI(title="CSV Check Queue", lifespan=lifespan)
@@ -82,6 +56,7 @@ async def invalid_request(_request: Request, error: RequestValidationError) -> R
         {"loc": issue["loc"], "msg": issue["msg"], "type": issue["type"]}
         for issue in error.errors()
     ]
+
     return Response(
         content=json.dumps({"detail": details}, ensure_ascii=True),
         media_type="application/json",
@@ -89,42 +64,63 @@ async def invalid_request(_request: Request, error: RequestValidationError) -> R
     )
 
 
+@app.exception_handler(psycopg.OperationalError)
+async def unavailable(_request: Request, _error: psycopg.OperationalError) -> Response:
+    return Response(status_code=503)
+
+
 @app.get("/health")
 def health(request: Request) -> dict[str, str]:
-    if not request.app.state.results_ready.is_set():
-        raise HTTPException(status_code=503, detail="Results consumer is not ready")
+    if not request.app.state.consumer.is_alive():
+        raise HTTPException(status_code=503, detail="Consumer stopped")
+
+    with db.connect("api") as database:
+        database.execute("SELECT 1")
 
     return {"status": "ok"}
 
 
-@app.post("/jobs", status_code=status.HTTP_202_ACCEPTED, response_model=JobAccepted)
-def create_job(payload: JobInput, request: Request, response: Response) -> JobAccepted:
-    if not request.app.state.results_ready.is_set():
-        raise HTTPException(status_code=503, detail="RabbitMQ is not ready")
+@app.get("/quota")
+def quota(response: Response) -> dict[str, int]:
+    response.headers["Cache-Control"] = "no-store"
 
-    jobs: JobStore = request.app.state.jobs
-    task = CsvCheckRequested(id=uuid4(), csv=payload.csv)
-    accepted = JobAccepted(id=task.id)
-    jobs.register(accepted)
+    with db.connect("api") as database:
+        return database.execute(
+            "SELECT capacity, reserved, spent, capacity - reserved - spent AS available FROM quota"
+        ).fetchone()
 
-    try:
-        publish_confirmed(TASKS, task.model_dump_json(), task.id, "CsvCheckRequested")
-    except (pika.exceptions.AMQPError, OSError) as error:
-        jobs.remove(task.id)
-        log.warning("Could not confirm publication of %s: %s", task.id, error)
 
-        raise HTTPException(status_code=503, detail="RabbitMQ publication could not be confirmed") from error
+@app.post("/jobs", status_code=status.HTTP_202_ACCEPTED)
+def create_job(payload: JobInput, response: Response) -> JobAccepted:
+    with db.connect("api") as database:
+        accepted = saga.register(database, payload.csv)
 
-    response.headers["Location"] = f"/jobs/{task.id}"
+    response.headers["Location"] = f"/jobs/{accepted.id}"
+
     return accepted
 
 
-@app.get("/jobs/{job_id}", response_model=JobDone | JobAccepted)
-def get_job(job_id: UUID, request: Request) -> JobDone | JobAccepted:
-    jobs: JobStore = request.app.state.jobs
-    job = jobs.get(job_id)
+@app.get("/jobs/{job_id}", response_model_exclude_none=True)
+def get_job(job_id: UUID, response: Response) -> JobDone | JobState:
+    response.headers["Cache-Control"] = "no-store"
+
+    with db.connect("api") as database:
+        job = saga.get(database, job_id)
 
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
 
     return job
+
+
+@app.delete("/jobs/{job_id}", status_code=202, response_model_exclude_none=True)
+def cancel_job(job_id: UUID) -> JobState:
+    with db.connect("api") as database:
+        job = saga.lock_job(database, job_id)
+
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+
+        saga.compensate(database, job)
+
+        return saga.get(database, job_id)
